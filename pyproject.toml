@@ -65,6 +65,9 @@ readme = {file = ["README.md", "CHANGELOG.md"], content-type = "text/markdown"}
 testpaths = [
     "tests",
 ]
+markers = [
+    "dotenv_spec: conformance tests generated from the POSIX-compliant dotenv specification",
+]
 
 [tool.coverage.run]
 relative_files = true

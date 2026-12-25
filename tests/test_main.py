@@ -12,6 +12,7 @@ import pytest
 
 import dotenv
 from dotenv.main import DotEnv
+from dotenv.parser import ParseError, parse
 
 
 def test_set_key_no_file(tmp_path):
@@ -28,22 +29,22 @@ def test_set_key_no_file(tmp_path):
 @pytest.mark.parametrize(
     "before,key,value,expected,after",
     [
-        ("", "a", "", (True, "a", ""), "a=''\n"),
-        ("", "a", "b", (True, "a", "b"), "a='b'\n"),
-        ("", "a", "'b'", (True, "a", "'b'"), "a='\\'b\\''\n"),
-        ("", "a", '"b"', (True, "a", '"b"'), "a='\"b\"'\n"),
-        ("", "a", "b'c", (True, "a", "b'c"), "a='b\\'c'\n"),
-        ("", "a", 'b"c', (True, "a", 'b"c'), "a='b\"c'\n"),
-        ("a=b", "a", "c", (True, "a", "c"), "a='c'\n"),
-        ("a=b\n", "a", "c", (True, "a", "c"), "a='c'\n"),
-        ("a=b\n\n", "a", "c", (True, "a", "c"), "a='c'\n\n"),
-        ("a=b\nc=d", "a", "e", (True, "a", "e"), "a='e'\nc=d"),
-        ("a=b\nc=d\ne=f", "c", "g", (True, "c", "g"), "a=b\nc='g'\ne=f"),
-        ("a=b\n", "c", "d", (True, "c", "d"), "a=b\nc='d'\n"),
-        ("a=b", "c", "d", (True, "c", "d"), "a=b\nc='d'\n"),
-        ("", "a", "b\\c", (True, "a", "b\\c"), "a='b\\\\c'\n"),
-        ("", "a", "b\\", (True, "a", "b\\"), "a='b\\\\'\n"),
-        ("", "a", "b\\'c", (True, "a", "b\\'c"), "a='b\\\\\\'c'\n"),
+        ("", "a", "", (True, "a", ""), 'a=""\n'),
+        ("", "a", "b", (True, "a", "b"), 'a="b"\n'),
+        ("", "a", "'b'", (True, "a", "'b'"), "a=\"'b'\"\n"),
+        ("", "a", '"b"', (True, "a", '"b"'), 'a="\\"b\\""\n'),
+        ("", "a", "b'c", (True, "a", "b'c"), 'a="b\'c"\n'),
+        ("", "a", 'b"c', (True, "a", 'b"c'), 'a="b\\"c"\n'),
+        ("a=b", "a", "c", (True, "a", "c"), 'a="c"\n'),
+        ("a=b\n", "a", "c", (True, "a", "c"), 'a="c"\n'),
+        ("a=b\n\n", "a", "c", (True, "a", "c"), 'a="c"\n\n'),
+        ("a=b\nc=d", "a", "e", (True, "a", "e"), 'a="e"\nc=d'),
+        ("a=b\nc=d\ne=f", "c", "g", (True, "c", "g"), 'a=b\nc="g"\ne=f'),
+        ("a=b\n", "c", "d", (True, "c", "d"), 'a=b\nc="d"\n'),
+        ("a=b", "c", "d", (True, "c", "d"), 'a=b\nc="d"\n'),
+        ("", "a", "b\\c", (True, "a", "b\\c"), 'a="b\\\\c"\n'),
+        ("", "a", "b\\", (True, "a", "b\\"), 'a="b\\\\"\n'),
+        ("", "a", "b\\'c", (True, "a", "b\\'c"), 'a="b\\\\\'c"\n'),
     ],
 )
 def test_set_key(dotenv_path, before, key, value, expected, after):
@@ -55,6 +56,9 @@ def test_set_key(dotenv_path, before, key, value, expected, after):
 
     assert result == expected
     assert dotenv_path.read_text() == after
+    # Whatever is written must be readable by the spec-conformant parser,
+    # otherwise the writer produced something outside the grammar.
+    assert dotenv.get_key(dotenv_path, key) == value
     mock_warning.assert_not_called()
 
 
@@ -90,11 +94,12 @@ def test_set_key_encoding(dotenv_path):
     result = dotenv.set_key(dotenv_path, "a", "é", encoding=encoding)
 
     assert result == (True, "a", "é")
-    assert dotenv_path.read_text(encoding=encoding) == "a='é'\n"
+    assert dotenv_path.read_text(encoding=encoding) == 'a="é"\n'
 
 
 @pytest.mark.skipif(
-    sys.platform == "win32", reason="file mode bits behave differently on Windows"
+    sys.platform == "win32",
+    reason="file mode bits behave differently on Windows",
 )
 def test_set_key_preserves_file_mode(dotenv_path):
     dotenv_path.write_text("a=x\n")
@@ -127,7 +132,8 @@ def test_rewrite_closes_file_handle_on_lstat_failure(tmp_path):
 
 
 @pytest.mark.skipif(
-    sys.platform == "win32", reason="symlinks require elevated privileges on Windows"
+    sys.platform == "win32",
+    reason="symlinks require elevated privileges on Windows",
 )
 def test_set_key_symlink_to_existing_file(tmp_path):
     target = tmp_path / "target.env"
@@ -144,7 +150,8 @@ def test_set_key_symlink_to_existing_file(tmp_path):
 
 
 @pytest.mark.skipif(
-    sys.platform == "win32", reason="symlinks require elevated privileges on Windows"
+    sys.platform == "win32",
+    reason="symlinks require elevated privileges on Windows",
 )
 def test_set_key_symlink_to_missing_file(tmp_path):
     target = tmp_path / "nx"
@@ -159,7 +166,8 @@ def test_set_key_symlink_to_missing_file(tmp_path):
 
 
 @pytest.mark.skipif(
-    sys.platform == "win32", reason="symlinks require elevated privileges on Windows"
+    sys.platform == "win32",
+    reason="symlinks require elevated privileges on Windows",
 )
 def test_set_key_follow_symlinks(tmp_path):
     target = tmp_path / "target.env"
@@ -319,7 +327,11 @@ def test_rewrite_read_only_file_leaves_no_temp_file(tmp_path, rewrite):
     [
         (lambda path: dotenv.dotenv_values(path), {"a": "x"}, "a=x\n"),
         (lambda path: dotenv.get_key(path, "a"), "x", "a=x\n"),
-        (lambda path: dotenv.set_key(path, "b", "y"), (True, "b", "y"), "a=x\nb='y'\n"),
+        (
+            lambda path: dotenv.set_key(path, "b", "y"),
+            (True, "b", "y"),
+            'a=x\nb="y"\n',
+        ),
         (lambda path: dotenv.unset_key(path, "a"), (True, "a"), ""),
     ],
     ids=["dotenv_values", "get_key", "set_key", "unset_key"],
@@ -387,7 +399,9 @@ def test_get_key_no_file(tmp_path):
     assert result is None
     mock_info.assert_has_calls(
         calls=[
-            mock.call("python-dotenv could not find configuration file %s.", nx_path)
+            mock.call(
+                "python-dotenv could not find configuration file %s.", nx_path
+            )
         ],
     )
     mock_warning.assert_has_calls(
@@ -402,7 +416,9 @@ def test_get_key_not_found(dotenv_path):
         result = dotenv.get_key(dotenv_path, "foo")
 
     assert result is None
-    mock_warning.assert_called_once_with("Key %s not found in %s.", "foo", dotenv_path)
+    mock_warning.assert_called_once_with(
+        "Key %s not found in %s.", "foo", dotenv_path
+    )
 
 
 def test_get_key_ok(dotenv_path):
@@ -418,22 +434,39 @@ def test_get_key_ok(dotenv_path):
 
 def test_get_key_encoding(dotenv_path):
     encoding = "latin-1"
-    dotenv_path.write_text("é=è", encoding=encoding)
+    dotenv_path.write_text("a=è", encoding=encoding)
 
-    result = dotenv.get_key(dotenv_path, "é", encoding=encoding)
+    result = dotenv.get_key(dotenv_path, "a", encoding=encoding)
 
     assert result == "è"
 
 
-def test_get_key_none(dotenv_path):
+def test_get_key_non_ascii_name(dotenv_path):
+    """An assignment name is a POSIX portable name, so this file is invalid."""
+    dotenv_path.write_text("é=è", encoding="utf-8")
+
+    with pytest.raises(ParseError):
+        dotenv.get_key(dotenv_path, "é")
+
+
+def test_get_key_empty_value_is_the_empty_string(dotenv_path):
+    """An assignment with nothing after `=` has the empty string as its value."""
     logger = logging.getLogger("dotenv.main")
-    dotenv_path.write_text("foo")
+    dotenv_path.write_text("foo=\n")
 
     with mock.patch.object(logger, "warning") as mock_warning:
         result = dotenv.get_key(dotenv_path, "foo")
 
-    assert result is None
+    assert result == ""
     mock_warning.assert_not_called()
+
+
+def test_get_key_invalid_document(dotenv_path):
+    """A name without `=` is not an assignment, so the document is invalid."""
+    dotenv_path.write_text("foo")
+
+    with pytest.raises(ParseError):
+        dotenv.get_key(dotenv_path, "foo")
 
 
 def test_empty_dotenv_dict_is_cached(tmp_path):
@@ -441,7 +474,7 @@ def test_empty_dotenv_dict_is_cached(tmp_path):
     dotenv_path.write_text("")
     dotenv_obj = DotEnv(dotenv_path)
 
-    with mock.patch.object(dotenv_obj, "parse", wraps=dotenv_obj.parse) as mock_parse:
+    with mock.patch("dotenv.main.parse", wraps=parse) as mock_parse:
         assert dotenv_obj.dict() == {}
         assert dotenv_obj.dict() == {}
 
@@ -460,25 +493,23 @@ def test_unset_with_value(dotenv_path):
     mock_warning.assert_not_called()
 
 
-def test_unset_no_value(dotenv_path):
-    logger = logging.getLogger("dotenv.main")
+def test_unset_invalid_document(dotenv_path):
+    """A name without `=` is not an assignment, so the document is invalid."""
     dotenv_path.write_text("foo")
 
-    with mock.patch.object(logger, "warning") as mock_warning:
-        result = dotenv.unset_key(dotenv_path, "foo")
+    with pytest.raises(ParseError):
+        dotenv.unset_key(dotenv_path, "foo")
 
-    assert result == (True, "foo")
-    assert dotenv_path.read_text() == ""
-    mock_warning.assert_not_called()
+    assert dotenv_path.read_text() == "foo"
 
 
 def test_unset_encoding(dotenv_path):
     encoding = "latin-1"
-    dotenv_path.write_text("é=x", encoding=encoding)
+    dotenv_path.write_text("a=é", encoding=encoding)
 
-    result = dotenv.unset_key(dotenv_path, "é", encoding=encoding)
+    result = dotenv.unset_key(dotenv_path, "a", encoding=encoding)
 
-    assert result == (True, "é")
+    assert result == (True, "a")
     assert dotenv_path.read_text(encoding=encoding) == ""
 
 
@@ -497,7 +528,8 @@ def test_unset_non_existent_file(tmp_path):
 
 
 @pytest.mark.skipif(
-    sys.platform == "win32", reason="symlinks require elevated privileges on Windows"
+    sys.platform == "win32",
+    reason="symlinks require elevated privileges on Windows",
 )
 def test_unset_key_symlink_to_existing_file(tmp_path):
     target = tmp_path / "target.env"
@@ -513,7 +545,8 @@ def test_unset_key_symlink_to_existing_file(tmp_path):
 
 
 @pytest.mark.skipif(
-    sys.platform == "win32", reason="symlinks require elevated privileges on Windows"
+    sys.platform == "win32",
+    reason="symlinks require elevated privileges on Windows",
 )
 def test_unset_key_symlink_to_missing_file(tmp_path):
     target = tmp_path / "nx"
@@ -530,7 +563,8 @@ def test_unset_key_symlink_to_missing_file(tmp_path):
 
 
 @pytest.mark.skipif(
-    sys.platform == "win32", reason="symlinks require elevated privileges on Windows"
+    sys.platform == "win32",
+    reason="symlinks require elevated privileges on Windows",
 )
 def test_unset_key_follow_symlinks(tmp_path):
     target = tmp_path / "target.env"
@@ -605,7 +639,8 @@ def test_find_dotenv_expands_user(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(
-    sys.platform == "win32", reason="This test assumes case-sensitive variable names"
+    sys.platform == "win32",
+    reason="This test assumes case-sensitive variable names",
 )
 @mock.patch.dict(os.environ, {}, clear=True)
 def test_load_dotenv_existing_file(dotenv_path):
@@ -679,7 +714,8 @@ def test_load_dotenv_disabled_notification(dotenv_path, flag_value):
 
 
 @pytest.mark.skipif(
-    sys.platform == "win32", reason="This test assumes case-sensitive variable names"
+    sys.platform == "win32",
+    reason="This test assumes case-sensitive variable names",
 )
 @pytest.mark.parametrize(
     "flag_value",
@@ -765,7 +801,8 @@ def test_load_dotenv_no_file_verbose():
 
 
 @pytest.mark.skipif(
-    sys.platform == "win32", reason="This test assumes case-sensitive variable names"
+    sys.platform == "win32",
+    reason="This test assumes case-sensitive variable names",
 )
 @mock.patch.dict(os.environ, {"a": "c"}, clear=True)
 def test_load_dotenv_existing_variable_no_override(dotenv_path):
@@ -778,7 +815,8 @@ def test_load_dotenv_existing_variable_no_override(dotenv_path):
 
 
 @pytest.mark.skipif(
-    sys.platform == "win32", reason="This test assumes case-sensitive variable names"
+    sys.platform == "win32",
+    reason="This test assumes case-sensitive variable names",
 )
 @mock.patch.dict(os.environ, {"a": "c"}, clear=True)
 def test_load_dotenv_existing_variable_override(dotenv_path):
@@ -791,7 +829,8 @@ def test_load_dotenv_existing_variable_override(dotenv_path):
 
 
 @pytest.mark.skipif(
-    sys.platform == "win32", reason="This test assumes case-sensitive variable names"
+    sys.platform == "win32",
+    reason="This test assumes case-sensitive variable names",
 )
 @mock.patch.dict(os.environ, {"a": "c"}, clear=True)
 def test_load_dotenv_redefine_var_used_in_file_no_override(dotenv_path):
@@ -804,7 +843,8 @@ def test_load_dotenv_redefine_var_used_in_file_no_override(dotenv_path):
 
 
 @pytest.mark.skipif(
-    sys.platform == "win32", reason="This test assumes case-sensitive variable names"
+    sys.platform == "win32",
+    reason="This test assumes case-sensitive variable names",
 )
 @mock.patch.dict(os.environ, {"a": "c"}, clear=True)
 def test_load_dotenv_redefine_var_used_in_file_with_override(dotenv_path):
@@ -817,7 +857,8 @@ def test_load_dotenv_redefine_var_used_in_file_with_override(dotenv_path):
 
 
 @pytest.mark.skipif(
-    sys.platform == "win32", reason="This test assumes case-sensitive variable names"
+    sys.platform == "win32",
+    reason="This test assumes case-sensitive variable names",
 )
 @mock.patch.dict(os.environ, {}, clear=True)
 def test_load_dotenv_string_io_utf_8():
@@ -830,7 +871,8 @@ def test_load_dotenv_string_io_utf_8():
 
 
 @pytest.mark.skipif(
-    sys.platform == "win32", reason="This test assumes case-sensitive variable names"
+    sys.platform == "win32",
+    reason="This test assumes case-sensitive variable names",
 )
 @mock.patch.dict(os.environ, {}, clear=True)
 def test_load_dotenv_file_stream(dotenv_path):
@@ -877,7 +919,8 @@ def test_dotenv_values_file(dotenv_path):
 
 
 @pytest.mark.skipif(
-    sys.platform == "win32", reason="This test assumes case-sensitive variable names"
+    sys.platform == "win32",
+    reason="This test assumes case-sensitive variable names",
 )
 @pytest.mark.parametrize(
     "env,string,interpolate,expected",

@@ -78,11 +78,13 @@ def test_get_empty_string_value(cli, dotenv_path):
 
 
 def test_get_value_without_equals(cli, dotenv_path):
+    """A line without an equal sign is not an assignment, so it is invalid."""
     dotenv_path.write_text("a")
 
     result = cli.invoke(dotenv_cli, ["--file", dotenv_path, "get", "a"])
 
-    assert (result.exit_code, result.output) == (1, "")
+    assert result.exit_code == 2
+    assert "Error parsing env file" in result.output
 
 
 def test_get_non_existent_value(cli, dotenv_path):
@@ -124,21 +126,21 @@ def test_unset_non_existent_value(cli, dotenv_path):
 @pytest.mark.parametrize(
     "quote_mode,variable,value,expected",
     (
-        ("always", "a", "x", "a='x'\n"),
+        ("always", "a", "x", 'a="x"\n'),
         ("never", "a", "x", "a=x\n"),
         ("auto", "a", "x", "a=x\n"),
-        ("auto", "a", "x y", "a='x y'\n"),
-        ("auto", "a", "$", "a='$'\n"),
+        ("auto", "a", "x y", 'a="x y"\n'),
+        ("auto", "a", "$", 'a="\\$"\n'),
     ),
 )
-def test_set_quote_options(cli, dotenv_path, quote_mode, variable, value, expected):
+def test_set_quote_options(
+    cli, dotenv_path, quote_mode, variable, value, expected
+):
     result = cli.invoke(
         dotenv_cli,
         [
             "--file",
             dotenv_path,
-            "--export",
-            "false",
             "--quote",
             quote_mode,
             "set",
@@ -147,35 +149,12 @@ def test_set_quote_options(cli, dotenv_path, quote_mode, variable, value, expect
         ],
     )
 
-    assert (result.exit_code, result.output) == (0, "{}={}\n".format(variable, value))
-    assert dotenv_path.read_text() == expected
-
-
-@pytest.mark.parametrize(
-    "dotenv_path,export_mode,variable,value,expected",
-    (
-        (Path(".nx_file"), "true", "a", "x", "export a='x'\n"),
-        (Path(".nx_file"), "false", "a", "x", "a='x'\n"),
-    ),
-)
-def test_set_export(cli, dotenv_path, export_mode, variable, value, expected):
-    result = cli.invoke(
-        dotenv_cli,
-        [
-            "--file",
-            dotenv_path,
-            "--quote",
-            "always",
-            "--export",
-            export_mode,
-            "set",
-            variable,
-            value,
-        ],
+    assert (result.exit_code, result.output) == (
+        0,
+        "{}={}\n".format(variable, value),
     )
-
-    assert (result.exit_code, result.output) == (0, "{}={}\n".format(variable, value))
     assert dotenv_path.read_text() == expected
+    assert dotenv.get_key(dotenv_path, variable) == value
 
 
 def test_set_non_existent_file(cli):
@@ -297,12 +276,16 @@ def test_run_interpolation_respects_override(
     check_process(result, exit_code=0, stdout=expected)
 
 
-def test_run_with_none_value(tmp_path):
-    (tmp_path / ".env").write_text("A=x\nc")
+def test_run_invalid_document(cli, dotenv_path):
+    """`run` refuses to start a command from a file it cannot parse."""
+    dotenv_path.write_text("A=x\nc")
 
-    result = run_dotenv(["run", "printenv", "A"], cwd=tmp_path)
+    result = cli.invoke(
+        dotenv_cli, ["--file", dotenv_path, "run", sys.executable, "--version"]
+    )
 
-    check_process(result, exit_code=0, stdout="x\n")
+    assert result.exit_code == 2
+    assert "Error parsing env file" in result.output
 
 
 def test_run_with_other_env(dotenv_path, tmp_path):
@@ -321,7 +304,7 @@ def test_run_with_other_env(dotenv_path, tmp_path):
     [
         (["list"], "a=x\n", "a=x\n"),
         (["get", "a"], "x\n", "a=x\n"),
-        (["set", "b", "y"], "b=y\n", "a=x\nb='y'\n"),
+        (["set", "b", "y"], "b=y\n", 'a=x\nb="y"\n'),
         (["unset", "a"], "Successfully removed a\n", ""),
         (
             ["run", sys.executable, "-c", "import os; print(os.environ['a'])"],
@@ -331,7 +314,9 @@ def test_run_with_other_env(dotenv_path, tmp_path):
     ],
     ids=["list", "get", "set", "unset", "run"],
 )
-def test_file_option_expands_user(tmp_path, args, expected_stdout, expected_content):
+def test_file_option_expands_user(
+    tmp_path, args, expected_stdout, expected_content
+):
     home = tmp_path / "home"
     home.mkdir()
     (home / ".env").write_text("a=x\n")
@@ -365,18 +350,28 @@ def test_run_with_path_from_env_file(tmp_path):
     # We use two commands (one prints "x", the other "y").
     dotenv_bin_dir = tmp_path / "dotenv-bin"
     dotenv_bin_dir.mkdir()
-    make_command(directory=dotenv_bin_dir, name="dotenv-test-command", output="x")
+    make_command(
+        directory=dotenv_bin_dir, name="dotenv-test-command", output="x"
+    )
     start_bin_dir = tmp_path / "start-bin"
     start_bin_dir.mkdir()
-    make_command(directory=start_bin_dir, name="dotenv-test-command", output="y")
+    make_command(
+        directory=start_bin_dir, name="dotenv-test-command", output="y"
+    )
     start_env = {
         **os.environ,
         "PATH": os.pathsep.join([str(start_bin_dir), os.environ["PATH"]]),
     }
-    # Unquoted, so that a Windows `PATH` ending with `\` isn't read as an escape.
-    (tmp_path / ".env").write_text(f"PATH={dotenv_bin_dir}{os.pathsep}${{PATH}}")
+    # Quoted, because a Windows `PATH` separates entries with `;`, which the
+    # grammar reserves outside quotes. Double quotes keep the backslashes of
+    # the directory literal and still expand `${PATH}`.
+    (tmp_path / ".env").write_text(
+        f'PATH="{dotenv_bin_dir}{os.pathsep}${{PATH}}"'
+    )
 
-    result = run_dotenv(["run", "dotenv-test-command"], cwd=tmp_path, env=start_env)
+    result = run_dotenv(
+        ["run", "dotenv-test-command"], cwd=tmp_path, env=start_env
+    )
 
     check_process(result, exit_code=0, stdout="x\n")
 
@@ -394,8 +389,13 @@ def test_run_python_uses_path_on_windows(dotenv_path, tmp_path):
 
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    make_command(directory=bin_dir, name="python", output="x")  # Creates `python.cmd`.
-    env = {**os.environ, "PATH": os.pathsep.join([str(bin_dir), os.environ["PATH"]])}
+    make_command(
+        directory=bin_dir, name="python", output="x"
+    )  # Creates `python.cmd`.
+    env = {
+        **os.environ,
+        "PATH": os.pathsep.join([str(bin_dir), os.environ["PATH"]]),
+    }
 
     result = run_dotenv(
         ["--file", str(dotenv_path), "run", "python", "-c", "print('y')"],
@@ -471,7 +471,14 @@ def test_run_with_dotenv_and_command_flags(dotenv_path, tmp_path):
     """
 
     result = run_dotenv(
-        ["--version", "--file", str(dotenv_path), "run", "printenv", "--version"],
+        [
+            "--version",
+            "--file",
+            str(dotenv_path),
+            "run",
+            "printenv",
+            "--version",
+        ],
         cwd=tmp_path,
     )
 
