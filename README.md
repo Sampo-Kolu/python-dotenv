@@ -169,68 +169,101 @@ Run `dotenv --help` for more information about the options and subcommands.
 
 ## File format
 
-The format is not formally specified and still improves over time. That being
-said, `.env` files should mostly look like Bash files. Reading from FIFOs (named
-pipes) on Unix systems is also supported.
+This project implements the [POSIX-compliant dotenv format][dotenv-spec]: a
+subset of Bash's assignment syntax defined by a formal grammar and a
+language-agnostic conformance suite, which this repository's test suite runs.
+Where this library still departs from the specification,
+[docs/dotenv-spec-gaps.md](docs/dotenv-spec-gaps.md) lists and explains every
+deviation. Reading from FIFOs (named pipes) on Unix systems is also supported.
 
-Keys can be unquoted or single-quoted. Values can be unquoted, single- or
-double-quoted. Spaces before and after keys, equal signs, and values are
-ignored. Values can be followed by a comment. Lines can start with the `export`
-directive, which does not affect their interpretation.
+Keys are unquoted POSIX portable names: a letter or an underscore followed by
+letters, digits or underscores. Values can be unquoted, single- or
+double-quoted. A key must be followed immediately by its equal sign, and an
+unquoted value ends at the first unescaped space, tab or newline, so
+`KEY = value` and `KEY= value` are parse errors: write `KEY=value`, and escape
+the spaces of a value that needs them (`KEY=a\ b`). Indentation before a key is
+fine. A `#` starts a comment when it is the first non-blank character of a
+line, or when it follows a value that whitespace has already ended.
 
 Allowed escape sequences:
 
-- in single-quoted values: `\\`, `\'`
-- in double-quoted values: `\\`, `\'`, `\"`, `\a`, `\b`, `\f`, `\n`, `\r`, `\t`, `\v`
+- in unquoted values: a backslash before any character yields that character,
+  and a backslash before a newline removes the newline
+- in double-quoted values: `\\`, `\"`, `\$`, `` \` ``, and a backslash before a
+  newline, which removes the newline
+- in single-quoted values: none. A `'` always ends the string.
+
+Any other escape keeps its backslash, so `"a\nb"` is the four characters
+`a\nb` rather than a newline.
+
+A document that does not follow this grammar is rejected: parsing raises
+`dotenv.ParseError` (a `ValueError`) that names the line and character at
+fault, rather than skipping the offending line.
 
 ### Multiline values
 
-It is possible for single- or double-quoted values to span multiple lines. The
-following examples are equivalent:
+A quoted value may contain literal newlines, which is how a value spans several
+lines. Single and double quotes behave the same here:
 
 ```bash
 FOO="first line
 second line"
 ```
 
+A backslash before a newline does the opposite: it removes the newline, which
+is how a long value is split over more than one line of the file:
+
 ```bash
-FOO="first line\nsecond line"
+FOO=first\
+second
 ```
+
+This assigns `firstsecond`. Note that an unquoted value ends at the first
+unescaped space, tab or newline, so spaces inside one have to be escaped as
+`\ `:
+
+```bash
+FOO=first\ second
+```
+
+This assigns `first second`.
+
+### Shell features that are not part of the format
+
+Command substitution is deliberately excluded, so a backtick is a parse error in
+an unquoted value and in a double-quoted one, where only `` \` `` is an escape.
+Inside single quotes it is an ordinary character, because nothing is special
+there. The shell's reserved characters (`|`, `&`, `;`, `<`, `>`, `(` and `)`) are
+also parse errors unless they are quoted, because a dotenv file is data, not a
+script.
 
 ### Variable without a value
 
-A variable can have no value:
-
-```bash
-FOO
-```
-
-It results in `dotenv_values` associating that variable name with the value
-`None` (e.g. `{"FOO": None}`. `load_dotenv`, on the other hand, simply ignores
-such variables.
-
-This shouldn't be confused with `FOO=`, in which case the variable is associated
-with the empty string.
+Every assignment needs an equal sign. `FOO` on its own is a parse error, and
+`FOO=` assigns the empty string.
 
 ### Variable expansion
 
-python-dotenv can interpolate variables using POSIX variable expansion.
+Values are evaluated with POSIX parameter expansion. The supported forms are
+`${FOO}`, `$FOO`, and the operators `-`, `:-`, `+`, `:+`, `=`, `:=`, `?` and
+`:?`, as in `${FOO:-default}`; `${FOO:+alternate}`; `${FOO:=default}`; and
+`${FOO:?message}`, which raises `dotenv.UndefinedVariable` when `FOO` is
+unset or empty. Expansions nest, so `${A:-${B:-c}}` works as it does in a
+shell. `${FOO=default}` and `${FOO:=default}` also add the name to the file's
+own scope, which later assignments see.
 
-With `load_dotenv(override=True)` or `dotenv_values()`, the value of a variable
-is the first of the values defined in the following list:
+An assignment's value is resolved against the process environment and the
+assignments above it. Which one wins is the override flag's job:
 
-- Value of that variable in the `.env` file.
-- Value of that variable in the environment.
-- Default value, if provided.
-- Empty string.
+- With `load_dotenv(override=True)` or `dotenv_values()`, the file's value
+  takes precedence over the environment.
+- With `load_dotenv(override=False)`, a name that already exists in the
+  environment shadows the file's assignment. The shadowed value is not
+  evaluated at all, so a `${FOO?}` or `${FOO:=x}` inside it has no effect.
 
-With `load_dotenv(override=False)`, the value of a variable is the first of the
-values defined in the following list:
-
-- Value of that variable in the environment.
-- Value of that variable in the `.env` file.
-- Default value, if provided.
-- Empty string.
+`load_dotenv` and `dotenv_values` additionally accept `interpolate=False`,
+which returns values with quotes and escapes processed but `$` left untouched.
+That is a library extension: the specification always evaluates expansions.
 
 ## Related Projects
 
@@ -251,6 +284,7 @@ This project is currently maintained by [Saurabh Kumar][saurabh-homepage] and
 the support of these [awesome people][contributors].
 
 [gh-bbc2]: https://github.com/bbc2
+[dotenv-spec]: https://github.com/php-xdg/dotenv-spec
 [saurabh-homepage]: https://saurabh-kumar.com
 [pypi_link]: https://badge.fury.io/py/python-dotenv
 [pypi_badge]: https://badge.fury.io/py/python-dotenv.svg

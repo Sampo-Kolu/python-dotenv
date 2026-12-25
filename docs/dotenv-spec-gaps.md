@@ -81,6 +81,11 @@ applies regexes: it strips `\s+#.*` from unquoted values and accepts
   whitespace); upstream discards `#tail` (`_comment` regex).
 *Fix: comment rules fall out of the state machine.*
 
+2.3 **[FIX] Line continuation.** `\<LF>` is removed entirely in unquoted
+and double-quoted strings (`syntax.md`, "Line continuation"). Upstream
+has no line-continuation support at all; the backslash stays in the
+value and the value terminates at the newline.
+
 2.4 **[FIX] The specification contradicts itself on `A=im\ #not-a-comment`.**
 `syntax.md` uses that exact input in its example block and states the
 value is `im`, i.e. that the comment starts at `#` even though the
@@ -94,11 +99,6 @@ in the *assignment list* and *comment* states, never in
 suite encodes the example rather than the machine, this is where this
 implementation will disagree, and the state machine is the normative text
 ("the following state machine is normative").
-
-2.3 **[FIX] Line continuation.** `\<LF>` is removed entirely in unquoted
-and double-quoted strings (`syntax.md`, "Line continuation"). Upstream
-has no line-continuation support at all; the backslash stays in the
-value and the value terminates at the newline.
 
 ## 3. Keys / identifiers (`syntax.md`, "Identifiers")
 
@@ -243,7 +243,9 @@ information in the message).*
 
 6.2 **[FIX] Evaluation error taxonomy.** The spec distinguishes
 evaluation errors from "Missing required value" errors (from `?`/`:?`).
-*Fix: `EvaluationError` and `MissingRequiredValueError` exceptions.*
+*Fix: `EvaluationError`, plus `UndefinedVariable` for `?`/`:?` — that is
+the name the conformance suite gives this error kind, while `evaluation.md`
+only describes the outcome.*
 
 6.3 **[FIX] Override semantics for assignments.** Per "Evaluating an
 assignment", when the override flag is false and the variable is already
@@ -290,6 +292,14 @@ re-emitted `Binding.original` text; the new AST nodes carry source
 spans so `set_key`/`unset_key` can splice the original text while
 erroring on genuinely broken files (6.1).
 
+7.3 **[FIX] `export` removed from the writer too.** `set_key(export=True)`
+and `dotenv --export set` prepended `export ` to the line they wrote.
+Since the grammar rejects that prefix (3.4), those options produced files
+this library cannot read, i.e. a writer that could invalidate its own
+output. *Fix: both options are gone; the only assignment form is
+`KEY=value`. `dotenv list --format export` is unaffected: it prints shell
+commands rather than a dotenv document.*
+
 ## 8. Summary of public API impact
 
 - `dotenv_values` / `load_dotenv` / `get_key` / `DotEnv.dict()` now
@@ -300,10 +310,43 @@ erroring on genuinely broken files (6.1).
 - `interpolate=False` is retained as an extension that skips the
   evaluation stage's expansion step (the conformance path always
   evaluates). **[DEV]**
-- `export` support is removed from parsing (3.4); `set_key(export=True)`
-  (writing `export K=...`) remains as a writer extension and now
-  produces files the spec parser rejects — callers using it opt out of
-  conformance. **[DEV]**
+- `export` support is removed from parsing (3.4) and from the writer
+  (7.3): `set_key`'s `export` argument and the CLI's `--export` option are
+  gone, because writing that prefix produced a file the parser rejects.
+- Assignment names are POSIX portable names, so a document whose keys use
+  other characters (e.g. `é=x`) is now a parse error rather than a binding.
 - New importable surface for conformance testing:
   `dotenv.parser.tokenize`, `dotenv.parser.parse` and
   `dotenv.variables.evaluate(text, env, override)`.
+
+## 9. Conformance suite
+
+`tests/spec/` is generated from the spec repository's JSON fixtures by
+[`dotenv-spec-converter`][converter]; the files are committed so that a
+plain `pytest` run is a conformance run, and each module's docstring
+records the spec revision it came from. Regenerate them with:
+
+```console
+$ dotenv-spec-convert <spec>/tests -o tests/spec \
+    --library dotenv --marker dotenv_spec --spec-rev <revision>
+```
+
+The suite carries the `dotenv_spec` marker, so `pytest -m 'not dotenv_spec'`
+runs only this project's own tests.
+
+Two properties of the implementation exist to satisfy this suite and are
+worth knowing about:
+
+- A spec evaluation case with no `env` is rendered with an empty
+  environment, because `evaluate()` reads `os.environ` by default, as the
+  specification's definition of an environment variable requires. The
+  generated tests therefore never depend on the machine that runs them.
+- `UndefinedVariable` is named after the `error` string the fixtures use.
+  `evaluation.md` itself only names the outcome ("immediately abort") and
+  leaves the class to the implementation.
+
+**Known failures.** `tests/test_cli.py` has four failures on Windows that
+are present at the upstream base commit as well: they shell out to
+`printenv`, which is not a Windows command. Everything else passes.
+
+[converter]: https://github.com/Sampo-Kolu/dotenv-spec-converter
