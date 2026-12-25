@@ -1,9 +1,27 @@
+"""Read, write, and use POSIX-compliant `.env` files.
+
+The public API is re-exported here: `load_dotenv` and `dotenv_values` for
+reading, `set_key` and `unset_key` for writing, `find_dotenv` and
+`get_key` for lookup. Parsing follows the POSIX-compliant dotenv
+specification; see `docs/dotenv-spec-gaps.md` for the deviations.
+"""
+
 from typing import Any, Optional
 
-from .main import dotenv_values, find_dotenv, get_key, load_dotenv, set_key, unset_key
+from .main import (
+    dotenv_values,
+    find_dotenv,
+    get_key,
+    load_dotenv,
+    set_key,
+    unset_key,
+)
+from .parser import ParseError
+from .variables import EvaluationError, MissingRequiredValueError
 
 
 def load_ipython_extension(ipython: Any) -> None:
+    """Register the %dotenv magic with an IPython shell."""
     from .ipython import load_ipython_extension
 
     load_ipython_extension(ipython)
@@ -48,4 +66,7 @@ __all__ = [
     "unset_key",
     "find_dotenv",
     "load_ipython_extension",
+    "ParseError",
+    "EvaluationError",
+    "MissingRequiredValueError",
 ]

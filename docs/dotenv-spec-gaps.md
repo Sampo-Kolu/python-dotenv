@@ -48,6 +48,16 @@ sees them, contradicting 1.1 at the *file* level. Kept because it is a
 practical necessity on Windows and invisible to the conformance suite
 (which feeds strings directly).
 
+1.5 **[FIX] Files are decoded as UTF-8 by default.** The specification
+states the file encoding MUST be UTF-8, but upstream opens the file with
+`encoding=None`, i.e. Python's locale default, which on Windows is a
+single-byte code page: a UTF-8 file with a non-ASCII value is
+mis-decoded, and a byte order mark becomes `ï»¿` before the parser can
+strip it. *Fix: `DotEnv`, its callers, and the CLI's `stream_file` read
+UTF-8 unless the caller passes an explicit `encoding`; a leading
+byte order mark is split off before parsing and put back by the writers,
+so `set_key`/`unset_key` do not lose it.*
+
 ## 2. Structure: comments and assignment lists (`syntax.md`)
 
 2.1 **[FIX] A file is a list of assignment expressions separated by any
@@ -70,6 +80,20 @@ applies regexes: it strips `\s+#.*` from unquoted values and accepts
 - `B="x"#tail` — spec value is `x#tail` (`#` follows `"`, not
   whitespace); upstream discards `#tail` (`_comment` regex).
 *Fix: comment rules fall out of the state machine.*
+
+2.4 **[FIX] The specification contradicts itself on `A=im\ #not-a-comment`.**
+`syntax.md` uses that exact input in its example block and states the
+value is `im`, i.e. that the comment starts at `#` even though the
+preceding space is escaped. The normative tokenizer state machine says
+otherwise: `tokenization.md` puts an escaped character in the buffer and
+returns to the value state, so the space is a buffered character and the
+`#` that follows it is an ordinary value character (`#` is only special
+in the *assignment list* and *comment* states, never in
+`assignment_value`). This fork follows the state machine, giving
+`im #not-a-comment`. The two readings cannot both hold; if the conformance
+suite encodes the example rather than the machine, this is where this
+implementation will disagree, and the state machine is the normative text
+("the following state machine is normative").
 
 2.3 **[FIX] Line continuation.** `\<LF>` is removed entirely in unquoted
 and double-quoted strings (`syntax.md`, "Line continuation"). Upstream
@@ -238,6 +262,15 @@ key is not already defined. Upstream's `set_as_environment_variables`
 uses `if k in os.environ` — matching for `os.environ`, but combined with
 6.3 it skips values *after* interpolation rather than skipping
 evaluation; the new evaluator implements the spec directly.
+
+6.6 **[DEV] `override` default differs between the evaluator and the
+high-level API.** `evaluation.md` makes `override` false by default, and
+`dotenv.variables.evaluate()` uses that default. `DotEnv` (and therefore
+`load_dotenv`/`dotenv_values`/`get_key`) keeps upstream's
+`override=True`: those functions have always preferred the file they read
+over the ambient environment, and the difference is observable in
+`dotenv_values()` on a file that references a name the process already
+exports. Callers who want the spec's precedence pass `override=False`.
 
 ## 7. Writer-side behaviors (outside the spec's grammar)
 

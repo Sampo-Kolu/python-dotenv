@@ -1,10 +1,17 @@
+"""Command-line interface for reading, writing and running dotenv files.
+
+Files are parsed and evaluated according to the POSIX-compliant dotenv
+specification; a file that violates the grammar makes every command that
+reads it exit with code 2.
+"""
+
 import json
 import os
 import shlex
 import shutil
 import sys
 from contextlib import contextmanager
-from typing import IO, Any, Dict, Iterator, List, Optional
+from typing import IO, Any, Dict, Generator, List, NoReturn, Optional
 
 if sys.platform == "win32":
     from subprocess import Popen
@@ -19,12 +26,18 @@ except ImportError:
     sys.exit(1)
 
 from .main import DotEnv, dotenv_values, set_key, unset_key
+from .parser import ParseError
 from .version import __version__
 
 
+def _fail_parse(exc: ParseError) -> NoReturn:
+    """Report a grammar violation and exit with code 2."""
+    print(f"Error parsing env file: {exc}", file=sys.stderr)
+    sys.exit(2)
+
+
 def enumerate_env() -> Optional[str]:
-    """
-    Return a path for the ${pwd}/.env file.
+    """Return a path for the ${pwd}/.env file.
 
     If pwd does not exist, return None.
     """
@@ -68,15 +81,13 @@ def cli(ctx: click.Context, file: Any, quote: Any, export: Any) -> None:
 
 
 @contextmanager
-def stream_file(path: os.PathLike) -> Iterator[IO[str]]:
-    """
-    Open a file and yield the corresponding (decoded) stream.
+def stream_file(path: os.PathLike) -> Generator[IO[str], None, None]:
+    """Open a file and yield the corresponding (decoded) stream.
 
     Exits with error code 2 if the file cannot be opened.
     """
-
     try:
-        with open(path) as stream:
+        with open(path, encoding="utf-8") as stream:
             yield stream
     except OSError as exc:
         print(f"Error opening env file: {exc}", file=sys.stderr)
@@ -98,7 +109,10 @@ def list_values(ctx: click.Context, output_format: str) -> None:
     file = ctx.obj["FILE"]
 
     with stream_file(file) as stream:
-        values = dotenv_values(stream=stream)
+        try:
+            values = dotenv_values(stream=stream)
+        except ParseError as exc:
+            _fail_parse(exc)
 
     if output_format == "json":
         click.echo(json.dumps(values, indent=2, sort_keys=True))
@@ -117,18 +131,18 @@ def list_values(ctx: click.Context, output_format: str) -> None:
 @click.argument("key", required=True)
 @click.argument("value", required=True)
 def set_value(ctx: click.Context, key: Any, value: Any) -> None:
-    """
-    Store the given key/value.
+    """Store the given key/value.
 
     This doesn't follow symlinks, to avoid accidentally modifying a file at a
     potentially untrusted path.
     """
-
     file = ctx.obj["FILE"]
     quote = ctx.obj["QUOTE"]
     export = ctx.obj["EXPORT"]
     try:
         success, key, value = set_key(file, key, value, quote, export)
+    except ParseError as exc:
+        _fail_parse(exc)
     except OSError as exc:
         print(f"Error writing env file: {exc}", file=sys.stderr)
         sys.exit(2)
@@ -146,7 +160,10 @@ def get(ctx: click.Context, key: Any) -> None:
     file = ctx.obj["FILE"]
 
     with stream_file(file) as stream:
-        values = dotenv_values(stream=stream)
+        try:
+            values = dotenv_values(stream=stream)
+        except ParseError as exc:
+            _fail_parse(exc)
 
     # Empty strings are valid values; only missing keys / bare keys (None) fail.
     if key not in values or values[key] is None:
@@ -158,8 +175,7 @@ def get(ctx: click.Context, key: Any) -> None:
 @click.pass_context
 @click.argument("key", required=True)
 def unset(ctx: click.Context, key: Any) -> None:
-    """
-    Removes the given key.
+    """Removes the given key.
 
     This doesn't follow symlinks, to avoid accidentally modifying a file at a
     potentially untrusted path.
@@ -168,6 +184,8 @@ def unset(ctx: click.Context, key: Any) -> None:
     quote = ctx.obj["QUOTE"]
     try:
         success, key = unset_key(file, key, quote)
+    except ParseError as exc:
+        _fail_parse(exc)
     except OSError as exc:
         print(f"Error writing env file: {exc}", file=sys.stderr)
         sys.exit(2)
@@ -191,18 +209,25 @@ def unset(ctx: click.Context, key: Any) -> None:
     help="Override variables from the environment file with those from the .env file.",
 )
 @click.argument("commandline", nargs=-1, type=click.UNPROCESSED)
-def run(ctx: click.Context, override: bool, commandline: tuple[str, ...]) -> None:
+def run(
+    ctx: click.Context, override: bool, commandline: tuple[str, ...]
+) -> None:
     """Run command with environment variables present."""
     file = ctx.obj["FILE"]
     if not os.path.isfile(file):
         raise click.BadParameter(
             f"Invalid value for '-f' \"{file}\" does not exist.", ctx=ctx
         )
-    dotenv_as_dict = {
-        k: v
-        for (k, v) in DotEnv(file, override=override, encoding="utf-8").dict().items()
-        if v is not None and (override or k not in os.environ)
-    }
+    try:
+        dotenv_as_dict = {
+            k: v
+            for (k, v) in DotEnv(file, override=override, encoding="utf-8")
+            .dict()
+            .items()
+            if v is not None and (override or k not in os.environ)
+        }
+    except ParseError as exc:
+        _fail_parse(exc)
 
     if not commandline:
         click.echo("No command given.")
@@ -224,7 +249,7 @@ def run_command(command: List[str], env: Dict[str, str]) -> None:
     env: Dict
         The additional environment variables
 
-    Returns
+    Returns:
     -------
     None
         This function does not return any value. It replaces the current process with the new one.

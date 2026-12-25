@@ -1,3 +1,9 @@
+"""Main user-facing API for reading and writing .env files.
+
+Parsing and evaluation follow the POSIX-compliant dotenv specification
+(`dotenv-spec`); see `dotenv.parser` and `dotenv.variables`.
+"""
+
 import io
 import logging
 import os
@@ -7,10 +13,19 @@ import sys
 import tempfile
 from collections import OrderedDict
 from contextlib import contextmanager
-from typing import IO, Dict, Iterable, Iterator, Mapping, Optional, Tuple, Union
+from typing import (
+    IO,
+    Dict,
+    Generator,
+    Iterator,
+    List,
+    Optional,
+    Tuple,
+    Union,
+)
 
-from .parser import Binding, parse_stream
-from .variables import parse_variables
+from .parser import Assignment, Characters, parse
+from .variables import evaluate_nodes
 
 # A type alias for a string path to be used for the paths in this file.
 # These paths may flow to `open()` and `os.replace()`.
@@ -18,28 +33,94 @@ StrPath = Union[str, "os.PathLike[str]"]
 
 logger = logging.getLogger(__name__)
 
+_BOM = "\ufeff"  # a byte order mark is tolerated at the start of a file
+
+
+def _split_bom(text: str) -> Tuple[str, str]:
+    """Split a leading byte order mark off `text`.
+
+    A byte order mark is not part of the dotenv grammar, but dropping it
+    silently is what a UTF-8 decoder does, so writers keep it in front of
+    the file they rewrite instead of losing it.
+
+    Args:
+        text: Raw text of a dotenv document.
+
+    Returns:
+        A `(bom, rest)` pair, where `bom` is the byte order mark (or an
+        empty string) and `rest` is the text to parse.
+    """
+    if text.startswith(_BOM):
+        return _BOM, text[len(_BOM) :]
+    return "", text
+
 
 def _load_dotenv_disabled() -> bool:
-    """
-    Determine if dotenv loading has been disabled.
-    """
+    """Return whether loading dotenv files has been disabled."""
     if "PYTHON_DOTENV_DISABLED" not in os.environ:
         return False
     value = os.environ["PYTHON_DOTENV_DISABLED"].casefold()
     return value in {"1", "true", "t", "yes", "y"}
 
 
-def with_warn_for_invalid_lines(mappings: Iterator[Binding]) -> Iterator[Binding]:
-    for mapping in mappings:
-        if mapping.error:
-            logger.warning(
-                "python-dotenv could not parse statement starting at line %s",
-                mapping.original.line,
-            )
-        yield mapping
+def _source_value(text: str, node: Assignment) -> str:
+    """Render an assignment's value with escapes resolved.
+
+    Literal segments contribute their decoded text; expansions (if any
+    survived tokenization, i.e. when `expand` was true) contribute their
+    original source text, so this is the value prior to interpolation.
+
+    Args:
+        text: The source document the node was parsed from.
+        node: The assignment node to render.
+
+    Returns:
+        The value string, before parameter expansion.
+    """
+    parts: List[str] = []
+    for segment in node.value:
+        if segment.kind == "Characters":
+            assert isinstance(segment, Characters)
+            parts.append(segment.value)
+        else:
+            parts.append(text[segment.src_start : segment.src_end])
+    return "".join(parts)
+
+
+def _binding_range(text: str, node: Assignment) -> Tuple[int, int]:
+    """Compute the source range to replace/delete for one assignment.
+
+    The range covers the assignment itself and, when the remainder of
+    the physical line is blank or a comment, the rest of that line
+    (including its linefeed), matching the whole-line semantics the
+    writers have always had. When another assignment shares the line,
+    only the value's own range is covered.
+
+    Args:
+        text: The source document.
+        node: The assignment node.
+
+    Returns:
+        A `(start, end)` slice range into `text`.
+    """
+    start = node.src_start
+    end = node.src_end
+    j = end
+    while j < len(text) and text[j] in " \t":
+        j += 1
+    if j >= len(text):
+        end = len(text)
+    elif text[j] == "\n":
+        end = j + 1
+    elif text[j] == "#":
+        newline = text.find("\n", j)
+        end = len(text) if newline == -1 else newline + 1
+    return start, end
 
 
 class DotEnv:
+    """Read a dotenv document and turn it into environment variables."""
+
     def __init__(
         self,
         dotenv_path: Optional[StrPath],
@@ -49,6 +130,26 @@ class DotEnv:
         interpolate: bool = True,
         override: bool = True,
     ) -> None:
+        """Initialize a reader for a dotenv document.
+
+        Args:
+            dotenv_path: Path to the dotenv file, or `None` to read from
+                `stream`.
+            stream: Text stream holding the document, used when
+                `dotenv_path` is `None`.
+            verbose: Whether to log a warning when the file is missing or
+                a key is not found.
+            encoding: Encoding used to read the file; defaults to
+                UTF-8, the only encoding the specification allows.
+            interpolate: Whether to evaluate parameter expansions; when
+                false, values are returned as written.
+            override: Whether values in the document take precedence over
+                environment variables of the same name, both when
+                resolving expansions and when exporting. The
+                specification's own default is `False`; this class keeps
+                upstream's `True` because `dotenv_values` has always
+                preferred the file it reads.
+        """
         self.dotenv_path: Optional[StrPath] = dotenv_path
         if isinstance(dotenv_path, str):
             self.dotenv_path = os.path.expanduser(dotenv_path)
@@ -57,12 +158,16 @@ class DotEnv:
         self.stream: Optional[IO[str]] = stream
         self._dict: Optional[Dict[str, Optional[str]]] = None
         self.verbose: bool = verbose
-        self.encoding: Optional[str] = encoding
+        # The specification requires UTF-8 (`syntax.md`), so that is what a
+        # document is decoded with unless the caller says otherwise. Going
+        # through the locale codec instead would turn a leading byte order
+        # mark into mojibake before the parser ever sees it.
+        self.encoding: str = encoding or "utf-8"
         self.interpolate: bool = interpolate
         self.override: bool = override
 
     @contextmanager
-    def _get_stream(self) -> Iterator[IO[str]]:
+    def _get_stream(self) -> Generator[IO[str], None, None]:
         if self.dotenv_path and _is_file_or_fifo(self.dotenv_path):
             with open(self.dotenv_path, encoding=self.encoding) as stream:
                 yield stream
@@ -76,45 +181,90 @@ class DotEnv:
                 )
             yield io.StringIO("")
 
+    def read(self) -> str:
+        """Return the full text of the dotenv document.
+
+        A leading byte order mark is dropped. Strictly, U+FEFF is neither
+        whitespace nor an identifier start, so the state machine would
+        reject it, but stripping it belongs to the decoding layer for
+        UTF-8 files; see `docs/dotenv-spec-gaps.md`, 1.3.
+        """
+        with self._get_stream() as stream:
+            text = stream.read()
+        return _split_bom(text)[1]
+
     def dict(self) -> Dict[str, Optional[str]]:
-        """Return dotenv as dict"""
+        """Return dotenv as dict.
+
+        Values are evaluated per the specification: parameter
+        expansions are resolved against the process environment and
+        earlier assignments, honouring the override flag. When
+        `interpolate` is false, values are returned with escapes
+        resolved but expansions left as literal text (a library
+        extension outside the specification).
+
+        Raises:
+            dotenv.parser.ParseError: If the document violates the
+                POSIX-compliant dotenv grammar.
+        """
         if self._dict is not None:
             return self._dict
 
-        raw_values = self.parse()
+        text = self.read()
+        nodes = parse(text, expand=self.interpolate)
 
         if self.interpolate:
             self._dict = OrderedDict(
-                resolve_variables(raw_values, override=self.override)
+                evaluate_nodes(nodes, os.environ, override=self.override)
             )
         else:
-            self._dict = OrderedDict(raw_values)
+            self._dict = OrderedDict(
+                (node.name, _source_value(text, node)) for node in nodes
+            )
 
         return self._dict
 
     def parse(self) -> Iterator[Tuple[str, Optional[str]]]:
-        with self._get_stream() as stream:
-            for mapping in with_warn_for_invalid_lines(parse_stream(stream)):
-                if mapping.key is not None:
-                    yield mapping.key, mapping.value
+        """Yield (key, value) pairs before parameter interpolation.
+
+        Raises:
+            dotenv.parser.ParseError: If the document violates the
+                POSIX-compliant dotenv grammar.
+        """
+        text = self.read()
+        for node in parse(text):
+            if node.name:
+                yield node.name, _source_value(text, node)
 
     def set_as_environment_variables(self) -> bool:
+        """Load the current dotenv as system environment variable.
+
+        Follows the exporting algorithm from the specification: each key
+        of the evaluated local scope is written to the process
+        environment when the override flag is set or the variable is not
+        already defined.
         """
-        Load the current dotenv as system environment variable.
-        """
-        if not self.dict():
+        data = self.dict()
+        if not data:
             return False
 
-        for k, v in self.dict().items():
-            if k in os.environ and not self.override:
-                continue
-            if v is not None:
-                os.environ[k] = v
+        for k, v in data.items():
+            if self.override or k not in os.environ:
+                if v is not None:
+                    os.environ[k] = v
 
         return True
 
     def get(self, key: str) -> Optional[str]:
-        """ """
+        """Return the value of `key`, or `None` when it is not defined.
+
+        Args:
+            key: Name to look up in the evaluated document.
+
+        Returns:
+            The evaluated value, or `None` if the document does not assign
+            the name. When `verbose`, a missing key is also logged.
+        """
         data = self.dict()
 
         if key in data:
@@ -131,8 +281,7 @@ def get_key(
     key_to_get: str,
     encoding: Optional[str] = "utf-8",
 ) -> Optional[str]:
-    """
-    Get the value of a given key from the given .env.
+    """Get the value of a given key from the given .env.
 
     Returns `None` if the key isn't found or doesn't have a value.
     """
@@ -140,8 +289,7 @@ def get_key(
 
 
 def _discard_temp_file(path: pathlib.Path) -> None:
-    """
-    Delete `rewrite`'s temporary file, ignoring any failure to do so.
+    """Delete `rewrite`'s temporary file, ignoring any failure to do so.
 
     This runs while another exception is propagating, so it must not raise:
     that error is the one worth reporting. On Windows, a file whose mode has
@@ -155,7 +303,9 @@ def _discard_temp_file(path: pathlib.Path) -> None:
             path.chmod(stat.S_IWRITE | stat.S_IREAD)
             path.unlink(missing_ok=True)
         except OSError:
-            logger.warning("python-dotenv could not remove the temporary file %s", path)
+            logger.warning(
+                "python-dotenv could not remove the temporary file %s", path
+            )
 
 
 @contextmanager
@@ -163,7 +313,24 @@ def rewrite(
     path: StrPath,
     encoding: Optional[str],
     follow_symlinks: bool = False,
-) -> Iterator[Tuple[IO[str], IO[str]]]:
+) -> Generator[Tuple[IO[str], IO[str]], None, None]:
+    """Rewrite a file in place through a temporary file.
+
+    Yields the open source file (which may be empty if `path` does not
+    exist) and the temporary destination. The destination replaces
+    `path` only when the body of the `with` block completes without
+    raising, so a failure leaves the original file untouched; the
+    original file's mode is carried over to the replacement.
+
+    Args:
+        path: The file to rewrite.
+        encoding: Encoding used for both the source and the replacement.
+        follow_symlinks: Whether to rewrite the file a symlink points at
+            instead of the symlink itself.
+
+    Yields:
+        A `(source, destination)` pair of open text files.
+    """
     if follow_symlinks:
         path = os.path.realpath(path)
 
@@ -221,6 +388,28 @@ def rewrite(
         raise error from None
 
 
+def _quote_value(value_to_set: str) -> str:
+    """Render a value as a spec-conformant double-quoted string.
+
+    Inside double-quoted strings, only backslash, double quote, dollar
+    sign and backtick are special (syntax.md); escaping those four makes
+    the value survive a round-trip through the spec-conformant parser.
+
+    Args:
+        value_to_set: The raw value to encode.
+
+    Returns:
+        The value wrapped in double quotes with the necessary escapes.
+    """
+    escaped = (
+        value_to_set.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("$", "\\$")
+        .replace("`", "\\`")
+    )
+    return f'"{escaped}"'
+
+
 def set_key(
     dotenv_path: StrPath,
     key_to_set: str,
@@ -230,14 +419,17 @@ def set_key(
     encoding: Optional[str] = "utf-8",
     follow_symlinks: bool = False,
 ) -> Tuple[Optional[bool], str, str]:
-    """
-    Adds or Updates a key/value to the given .env
+    """Adds or updates a key/value to the given .env file.
 
     The target .env file is created if it doesn't exist.
 
     This function doesn't follow symlinks by default, to avoid accidentally
     modifying a file at a potentially untrusted path. If you don't need this
     protection and need symlinks to be followed, use `follow_symlinks`.
+
+    Raises:
+        dotenv.parser.ParseError: If the existing file violates the
+            POSIX-compliant dotenv grammar.
     """
     if isinstance(dotenv_path, str):
         dotenv_path = os.path.expanduser(dotenv_path)
@@ -251,12 +443,7 @@ def set_key(
     )
 
     if quote:
-        # The single-quoted-value parser decodes `\\` and `\'`, so both have to
-        # be escaped here for the value to survive a write/read round-trip.
-        # Backslashes first, otherwise the backslash added by the quote
-        # escaping would be escaped in turn.
-        escaped = value_to_set.replace("\\", "\\\\").replace("'", "\\'")
-        value_out = f"'{escaped}'"
+        value_out = _quote_value(value_to_set)
     else:
         value_out = value_to_set
     if export:
@@ -264,23 +451,31 @@ def set_key(
     else:
         line_out = f"{key_to_set}={value_out}\n"
 
-    with rewrite(dotenv_path, encoding=encoding, follow_symlinks=follow_symlinks) as (
+    with rewrite(
+        dotenv_path, encoding=encoding, follow_symlinks=follow_symlinks
+    ) as (
         source,
         dest,
     ):
+        bom, text = _split_bom(source.read())
         replaced = False
-        missing_newline = False
-        for mapping in with_warn_for_invalid_lines(parse_stream(source)):
-            if mapping.key == key_to_set:
-                dest.write(line_out)
+        pieces: List[str] = []
+        cursor = 0
+        for node in parse(text):
+            if node.name == key_to_set:
+                start, end = _binding_range(text, node)
+                pieces.append(text[cursor:start])
+                pieces.append(line_out)
+                cursor = end
                 replaced = True
-            else:
-                dest.write(mapping.original.string)
-                missing_newline = not mapping.original.string.endswith("\n")
         if not replaced:
-            if missing_newline:
-                dest.write("\n")
-            dest.write(line_out)
+            pieces.append(text)
+            if text and not text.endswith("\n"):
+                pieces.append("\n")
+            pieces.append(line_out)
+        else:
+            pieces.append(text[cursor:])
+        dest.write(bom + "".join(pieces))
 
     return True, key_to_set, value_to_set
 
@@ -292,8 +487,7 @@ def unset_key(
     encoding: Optional[str] = "utf-8",
     follow_symlinks: bool = False,
 ) -> Tuple[Optional[bool], str]:
-    """
-    Removes a given key from the given `.env` file.
+    """Removes a given key from the given `.env` file.
 
     If the .env path given doesn't exist, fails.
     If the given key doesn't exist in the .env, fails.
@@ -301,6 +495,10 @@ def unset_key(
     This function doesn't follow symlinks by default, to avoid accidentally
     modifying a file at a potentially untrusted path. If you don't need this
     protection and need symlinks to be followed, use `follow_symlinks`.
+
+    Raises:
+        dotenv.parser.ParseError: If the existing file violates the
+            POSIX-compliant dotenv grammar.
     """
     if isinstance(dotenv_path, str):
         dotenv_path = os.path.expanduser(dotenv_path)
@@ -311,54 +509,37 @@ def unset_key(
         return None, key_to_unset
 
     removed = False
-    with rewrite(dotenv_path, encoding=encoding, follow_symlinks=follow_symlinks) as (
+    with rewrite(
+        dotenv_path, encoding=encoding, follow_symlinks=follow_symlinks
+    ) as (
         source,
         dest,
     ):
-        for mapping in with_warn_for_invalid_lines(parse_stream(source)):
-            if mapping.key == key_to_unset:
+        bom, text = _split_bom(source.read())
+        pieces: List[str] = []
+        cursor = 0
+        for node in parse(text):
+            if node.name == key_to_unset:
+                start, end = _binding_range(text, node)
+                pieces.append(text[cursor:start])
+                cursor = end
                 removed = True
-            else:
-                dest.write(mapping.original.string)
+        pieces.append(text[cursor:])
+        dest.write(bom + "".join(pieces))
 
     if not removed:
         logger.warning(
-            "Key %s not removed from %s - key doesn't exist.", key_to_unset, dotenv_path
+            "Key %s not removed from %s - key doesn't exist.",
+            key_to_unset,
+            dotenv_path,
         )
         return None, key_to_unset
 
     return removed, key_to_unset
 
 
-def resolve_variables(
-    values: Iterable[Tuple[str, Optional[str]]],
-    override: bool,
-) -> Mapping[str, Optional[str]]:
-    new_values: Dict[str, Optional[str]] = {}
-
-    for name, value in values:
-        if value is None:
-            result = None
-        else:
-            atoms = parse_variables(value)
-            env: Dict[str, Optional[str]] = {}
-            if override:
-                env.update(os.environ)  # type: ignore
-                env.update(new_values)
-            else:
-                env.update(new_values)
-                env.update(os.environ)  # type: ignore
-            result = "".join(atom.resolve(env) for atom in atoms)
-
-        new_values[name] = result
-
-    return new_values
-
-
 def _walk_to_root(path: str) -> Iterator[str]:
-    """
-    Yield directories starting from the given directory up to the root
-    """
+    """Yield directories starting from the given directory up to the root."""
     if not os.path.exists(path):
         raise IOError("Starting path not found")
 
@@ -378,8 +559,7 @@ def find_dotenv(
     raise_error_if_not_found: bool = False,
     usecwd: bool = False,
 ) -> str:
-    """
-    Search in increasingly higher folders for the given file
+    """Search in increasingly higher folders for the given file.
 
     A leading `~` in `filename` is expanded to the user's home directory, and
     an absolute `filename` is returned as is if it exists.
@@ -389,7 +569,7 @@ def find_dotenv(
     filename = os.path.expanduser(filename)
 
     def _is_interactive():
-        """Decide whether this is running in a REPL or IPython notebook"""
+        """Decide whether this is running in a REPL or IPython notebook."""
         if hasattr(sys, "ps1") or hasattr(sys, "ps2"):
             return True
         try:
@@ -401,7 +581,12 @@ def find_dotenv(
     def _is_debugger():
         return sys.gettrace() is not None
 
-    if usecwd or _is_interactive() or _is_debugger() or getattr(sys, "frozen", False):
+    if (
+        usecwd
+        or _is_interactive()
+        or _is_debugger()
+        or getattr(sys, "frozen", False)
+    ):
         # Should work without __file__, e.g. in REPL or IPython notebook.
         path = os.getcwd()
     else:
@@ -446,8 +631,9 @@ def load_dotenv(
         verbose: Whether to output a warning the .env file is missing.
         override: Whether to override the system environment variables with the variables
             from the `.env` file.
-        interpolate: Whether to interpolate variables using POSIX variable expansion.
+        interpolate: Whether to expand variables using POSIX parameter expansion.
         encoding: Encoding to be used to read the file.
+
     Returns:
         Bool: True if at least one environment variable is set else False
 
@@ -458,6 +644,10 @@ def load_dotenv(
 
     If the environment variable `PYTHON_DOTENV_DISABLED` is set to a truthy value,
     .env loading is disabled.
+
+    Raises:
+        dotenv.parser.ParseError: If the file violates the
+            POSIX-compliant dotenv grammar.
     """
     if _load_dotenv_disabled():
         logger.debug(
@@ -486,23 +676,27 @@ def dotenv_values(
     interpolate: bool = True,
     encoding: Optional[str] = "utf-8",
 ) -> Dict[str, Optional[str]]:
-    """
-    Parse a .env file and return its content as a dict.
-
-    The returned dict will have `None` values for keys without values in the .env file.
-    For example, `foo=bar` results in `{"foo": "bar"}` whereas `foo` alone results in
-    `{"foo": None}`
+    """Parse a .env file and return its content as a dict.
 
     Parameters:
         dotenv_path: Absolute or relative path to the .env file. A leading `~` is
             expanded to the user's home directory.
         stream: `StringIO` object with .env content, used if `dotenv_path` is `None`.
         verbose: Whether to output a warning if the .env file is missing.
-        interpolate: Whether to interpolate variables using POSIX variable expansion.
+        interpolate: Whether to expand variables using POSIX parameter expansion.
         encoding: Encoding to be used to read the file.
+
+    Returns:
+        A dict of string values; every syntactically valid assignment in
+        a POSIX-compliant dotenv file has a value, so values are never
+        `None`.
 
     If both `dotenv_path` and `stream` are `None`, `find_dotenv()` is used to find the
     .env file.
+
+    Raises:
+        dotenv.parser.ParseError: If the file violates the
+            POSIX-compliant dotenv grammar.
     """
     if dotenv_path is None and stream is None:
         dotenv_path = find_dotenv()
@@ -518,9 +712,7 @@ def dotenv_values(
 
 
 def _is_file_or_fifo(path: StrPath) -> bool:
-    """
-    Return True if `path` exists and is either a regular file or a FIFO.
-    """
+    """Return True if `path` exists and is either a regular file or a FIFO."""
     if os.path.isfile(path):
         return True
 
