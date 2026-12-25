@@ -70,7 +70,8 @@ class Token(NamedTuple):
             `StartExpansion`, `ExpansionOperator`, `EndExpansion`, `EOF`.
         value: The token's value as defined by the state machine (the
             assignment name, the literal text, the expansion name or
-            operator, or the empty string).
+            operator, the closing brace of an expansion, or the empty
+            string for `EOF`).
         start: Offset of the first character of the source text that
             produced this token. An extension over the specification,
             used for source splicing by the writers and raw views.
@@ -492,7 +493,10 @@ class _Tokenizer:
                     )
                 elif char == "}":
                     self._flush()
-                    self._emit(END_EXPANSION, "", position, position + 1)
+                    # The specification does not state this token's value, but
+                    # its conformance suite expects the closing brace, as for
+                    # every other single-character token.
+                    self._emit(END_EXPANSION, "}", position, position + 1)
                     if self._dollar_stack:
                         self._dollar_stack.pop()
                     self._state = self._pop_return()

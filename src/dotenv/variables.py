@@ -18,13 +18,14 @@ tests:
 
 from __future__ import annotations
 
+import os
 from typing import Dict, List, Mapping, Optional
 
 from .parser import Assignment, Characters, Expansion, Node, parse
 
 __all__ = [
     "EvaluationError",
-    "MissingRequiredValueError",
+    "UndefinedVariable",
     "evaluate",
     "evaluate_nodes",
 ]
@@ -37,11 +38,12 @@ class EvaluationError(Exception):
     """
 
 
-class MissingRequiredValueError(EvaluationError):
+class UndefinedVariable(EvaluationError):
     """Raised by the `?` and `:?` operators for a missing value.
 
-    Corresponds to the "Missing required value error" outcome of
-    `evaluation.md`.
+    This is the `UndefinedVariable` error kind of the specification's
+    conformance suite, which corresponds to the "Missing required value
+    error" outcome of `evaluation.md`.
     """
 
 
@@ -57,8 +59,12 @@ def evaluate(
 
     Args:
         text: The document text.
-        env: The process environment to resolve names against. When
-            `None`, an empty mapping is used, per `tests.md`.
+        env: The environment to resolve names against, as defined by
+            `evaluation.md`: an entry counts as defined when a real
+            process environment would return a value for it. Defaults
+            to `os.environ`; pass `{}` to evaluate in a closed,
+            reproducible environment, which is what the conformance
+            tests do.
         override: The override flag; defaults to `False`, per
             `evaluation.md`.
 
@@ -69,10 +75,11 @@ def evaluate(
     Raises:
         dotenv.parser.ParseError: If the document violates the grammar.
         EvaluationError: If evaluation fails.
-        MissingRequiredValueError: If a `?` or `:?` expansion finds the
+        UndefinedVariable: If a `?` or `:?` expansion finds the
             variable unset (or empty, for `:?`).
     """
-    return evaluate_nodes(parse(text), env or {}, override)
+    environment = os.environ if env is None else env
+    return evaluate_nodes(parse(text), environment, override)
 
 
 def evaluate_nodes(
@@ -93,7 +100,7 @@ def evaluate_nodes(
     Raises:
         EvaluationError: If a node is not an assignment or an unknown
             expansion operator is found.
-        MissingRequiredValueError: For `?`/`:?" failures.
+        UndefinedVariable: For `?` and `:?` failures.
     """
     local_scope: Dict[str, str] = {}
     for node in nodes:
@@ -182,7 +189,7 @@ def _evaluate_expansion(
             message = default()
             if not message:
                 message = f"missing required value for '{name}'"
-            raise MissingRequiredValueError(message)
+            raise UndefinedVariable(message)
     else:
         raise EvaluationError(
             f"evaluation error: unknown expansion operator {operator!r}"

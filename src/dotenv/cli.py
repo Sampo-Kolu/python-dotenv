@@ -64,20 +64,13 @@ def enumerate_env() -> Optional[str]:
     type=click.Choice(["always", "never", "auto"]),
     help="Whether to quote or not the variable values. Default mode is always. This does not affect parsing.",
 )
-@click.option(
-    "-e",
-    "--export",
-    default=False,
-    type=click.BOOL,
-    help="Whether to write the dot file as an executable bash script.",
-)
 @click.version_option(version=__version__)
 @click.pass_context
-def cli(ctx: click.Context, file: Any, quote: Any, export: Any) -> None:
+def cli(ctx: click.Context, file: Any, quote: Any) -> None:
     """This script is used to set, get or unset values from a .env file."""
     if file is not None:
         file = os.path.expanduser(file)
-    ctx.obj = {"QUOTE": quote, "EXPORT": export, "FILE": file}
+    ctx.obj = {"QUOTE": quote, "FILE": file}
 
 
 @contextmanager
@@ -138,9 +131,8 @@ def set_value(ctx: click.Context, key: Any, value: Any) -> None:
     """
     file = ctx.obj["FILE"]
     quote = ctx.obj["QUOTE"]
-    export = ctx.obj["EXPORT"]
     try:
-        success, key, value = set_key(file, key, value, quote, export)
+        success, key, value = set_key(file, key, value, quote)
     except ParseError as exc:
         _fail_parse(exc)
     except OSError as exc:
@@ -165,7 +157,7 @@ def get(ctx: click.Context, key: Any) -> None:
         except ParseError as exc:
             _fail_parse(exc)
 
-    # Empty strings are valid values; only missing keys / bare keys (None) fail.
+    # Empty strings are valid values; only a missing key fails.
     if key not in values or values[key] is None:
         sys.exit(1)
     click.echo(values[key])

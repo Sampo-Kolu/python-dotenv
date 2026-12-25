@@ -415,7 +415,6 @@ def set_key(
     key_to_set: str,
     value_to_set: str,
     quote_mode: str = "always",
-    export: bool = False,
     encoding: Optional[str] = "utf-8",
     follow_symlinks: bool = False,
 ) -> Tuple[Optional[bool], str, str]:
@@ -423,11 +422,31 @@ def set_key(
 
     The target .env file is created if it doesn't exist.
 
+    The value is written as a double-quoted string whenever it is quoted,
+    because that is the only form of the specification's grammar that can
+    represent an arbitrary value and survive a round trip through the
+    parser: single quotes have no escape mechanism at all, so a value
+    containing `'` cannot be written with them.
+
     This function doesn't follow symlinks by default, to avoid accidentally
     modifying a file at a potentially untrusted path. If you don't need this
     protection and need symlinks to be followed, use `follow_symlinks`.
 
+    Args:
+        dotenv_path: Path of the file to write.
+        key_to_set: Name of the assignment to add or update.
+        value_to_set: Raw value to write; it is escaped as needed.
+        quote_mode: One of `always`, `auto` or `never`. `never` writes the
+            value verbatim, which is only valid for text that is not
+            special to the grammar.
+        encoding: Encoding used to read and write the file.
+        follow_symlinks: Whether to write through a symbolic link.
+
+    Returns:
+        A `(success, key, value)` tuple.
+
     Raises:
+        ValueError: If `quote_mode` is not one of the accepted values.
         dotenv.parser.ParseError: If the existing file violates the
             POSIX-compliant dotenv grammar.
     """
@@ -446,10 +465,7 @@ def set_key(
         value_out = _quote_value(value_to_set)
     else:
         value_out = value_to_set
-    if export:
-        line_out = f"export {key_to_set}={value_out}\n"
-    else:
-        line_out = f"{key_to_set}={value_out}\n"
+    line_out = f"{key_to_set}={value_out}\n"
 
     with rewrite(
         dotenv_path, encoding=encoding, follow_symlinks=follow_symlinks

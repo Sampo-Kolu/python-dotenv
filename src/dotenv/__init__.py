@@ -17,7 +17,7 @@ from .main import (
     unset_key,
 )
 from .parser import ParseError
-from .variables import EvaluationError, MissingRequiredValueError
+from .variables import EvaluationError, UndefinedVariable
 
 
 def load_ipython_extension(ipython: Any) -> None:
@@ -68,5 +68,5 @@ __all__ = [
     "load_ipython_extension",
     "ParseError",
     "EvaluationError",
-    "MissingRequiredValueError",
+    "UndefinedVariable",
 ]
