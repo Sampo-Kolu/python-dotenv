@@ -1,8 +1,20 @@
 repos:
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.12.0
+    rev: v0.15.10
     hooks:
       # Run the linter.
       - id: ruff
       # Run the formatter.
       - id: ruff-format
+
+  - repo: local
+    hooks:
+      # Static type checking of the library with Astral's type checker.
+      # Scoped to src/ for now: the test suite is still being migrated to the
+      # spec-compliant API, and its stale imports are tracked there.
+      - id: ty-check
+        name: ty check
+        entry: ty check src/
+        language: system
+        types: [python]
+        pass_filenames: false

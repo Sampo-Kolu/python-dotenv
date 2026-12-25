@@ -1,3 +1,5 @@
+line-length = 80
+
 [lint]
 select = [
     # pycodestyle
@@ -16,4 +18,14 @@ select = [
 
     # flake8-builtins
     "A",
+
+    # pydocstyle (Google style)
+    "D",
 ]
+
+[lint.pydocstyle]
+convention = "google"
+
+[lint.per-file-ignores]
+# Tests are free to use long, terse lines and skip docstrings.
+"tests/*" = ["D"]

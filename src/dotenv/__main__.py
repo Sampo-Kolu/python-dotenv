@@ -1,4 +1,4 @@
-"""Entry point for cli, enables execution with `python -m dotenv`"""
+"""Entry point for the CLI, enabling execution with `python -m dotenv`."""
 
 from .cli import cli
 
